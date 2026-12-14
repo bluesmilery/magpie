@@ -11,11 +11,77 @@ import (
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 	"gopkg.in/yaml.v3"
 )
+
+func TestHermesModelEfforts(t *testing.T) {
+	home, path := hermesAnthropicHome(t)
+	const base = "https://example.test/v1"
+	if err := provider.Save(provider.Provider{ID: "think", Name: "Think", Chat: base, Key: "k",
+		Models: []string{"kimi/k3.1-pro", "gpt", "plain"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.SaveLive("think", base, []catalog.Model{
+		{ID: "kimi/k3.1-pro", Efforts: []string{"low", "high", "max"}},
+		{ID: "gpt", Efforts: []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}},
+		{ID: "plain"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.SaveLive("relay", "https://relay.example/v1", []catalog.Model{
+		{ID: "claude-opus-5-5", Efforts: []string{"low", "high"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	setUpInMagpie("hermes")
+	a := hermes(home)
+	if err := a.Field("model").Set("magpie/think/kimi/k3.1-pro"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(route, id string, want ...string) {
+		t.Helper()
+		var c struct {
+			Providers map[string]struct{ Models []any }
+		}
+		if err := yaml.Unmarshal([]byte(readFile(path)), &c); err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range c.Providers[route].Models {
+			if row == id && len(want) == 0 {
+				return
+			}
+			if m, ok := row.(map[string]any); ok && m["id"] == id {
+				levels, _ := m["reasoning_efforts"].([]any)
+				if len(want) > 0 && slices.EqualFunc(levels, want, func(v any, w string) bool { return v == w }) {
+					return
+				}
+			}
+		}
+		t.Errorf("%s: want %s with efforts %v, got %v", route, id, want, c.Providers[route].Models)
+	}
+	check(magpieID, "think/kimi/k3.1-pro", "low", "high", "max")
+	check(magpieID, "think/gpt", "low", "medium", "high", "xhigh", "max")
+	check(magpieID, "think/plain")
+	check(hermesAnthropicID, "relay/claude-opus-5-5", "low", "high")
+	if err := provider.SetModelEfforts("think/kimi/k3.1-pro", []string{"high", "max"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	check(magpieID, "think/kimi/k3.1-pro", "high", "max")
+	if err := provider.SetModelReasonless("think/kimi/k3.1-pro", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	check(magpieID, "think/kimi/k3.1-pro")
+}
 
 func TestHermes(t *testing.T) {
 	home := t.TempDir()

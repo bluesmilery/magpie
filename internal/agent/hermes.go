@@ -783,7 +783,7 @@ type hermesProviderEntry struct {
 	APIKey         string            `yaml:"api_key"`
 	APIMode        string            `yaml:"api_mode"`
 	Headers        map[string]string `yaml:"extra_headers"`
-	Models         []string          `yaml:"models"`
+	Models         []any             `yaml:"models"`
 	DiscoverModels *bool             `yaml:"discover_models,omitempty"`
 }
 
@@ -863,44 +863,43 @@ func hermesOnMessages(m catalog.Model) bool {
 	return !slices.Contains(m.APIs, string(provider.Responses)) && slices.Contains(m.APIs, string(provider.Anthropic))
 }
 
+// hermesModelRow keeps the ordered allowlist Hermes reads in _declared_model_ids.
+// Its _normalize_provider_models takes metadata on an id row alongside plain ids.
+func hermesModelRow(m catalog.Model) any {
+	var levels []string
+	// Hermes's OPENAI_COMPAT_WIRE_EFFORTS, not its longer internal ladder.
+	for _, level := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"} {
+		if modelEffort(m.Efforts, level) != "" || level == "none" && slices.Contains(m.Efforts, "off") {
+			levels = append(levels, level)
+		}
+	}
+	if len(levels) == 0 {
+		return m.ID
+	}
+	return map[string]any{"id": m.ID, "reasoning_efforts": levels}
+}
+
 // hermesProviderAt is magpie's chat entry under providers, for a Hermes
-// reaching the gateway at gw, with every model of the catalog. Hermes
+// reaching the gateway at gw, before hermesEntries adds the models. Hermes
 // sends its own User-Agent only from a recent release on, so the header
 // names it for the gateway's usage view.
 func hermesProviderAt(gw string) hermesProviderEntry {
-	ms := []string{}
-	for _, m := range sharedModels("hermes") {
-		ms = append(ms, m.ID)
-	}
 	return hermesProviderEntry{
 		Name: magpieID, BaseURL: hermesBase(gw, "chat_completions"), APIKey: keyAt(gw), APIMode: "chat_completions",
-		Headers: map[string]string{"User-Agent": "hermes-agent"}, Models: ms,
+		Headers:        map[string]string{"User-Agent": "hermes-agent"},
 		DiscoverModels: new(bool),
 	}
-}
-
-// hermesSplit is whether the config at path has magpie's models served
-// best on Messages under the Anthropic entry: unless the user gave
-// "magpie" an API of their own, which then serves every model as they set
-// (cherish_onlyy's anthropic_messages by hand, #5315), and only while the
-// catalog has such a model.
-func hermesSplit(path string) (anthropic []string, split bool) {
-	if _, mine := hermesModeIn(path, magpieID); mine {
-		return nil, false
-	}
-	for _, m := range sharedModels("hermes") {
-		if hermesOnMessages(m) {
-			anthropic = append(anthropic, m.ID)
-		}
-	}
-	return anthropic, len(anthropic) > 0
 }
 
 // hermesRoute is the entry of magpie's a model of magpie's, ref, goes
 // under in the config at path
 func hermesRoute(path, ref string) string {
-	if anth, ok := hermesSplit(path); ok && slices.Contains(anth, ref) {
-		return hermesAnthropicID
+	if _, mine := hermesModeIn(path, magpieID); !mine {
+		for _, m := range sharedModels("hermes") {
+			if m.ID == ref && hermesOnMessages(m) {
+				return hermesAnthropicID
+			}
+		}
 	}
 	return magpieID
 }
@@ -913,15 +912,19 @@ func hermesEntries(at place, path string) [][2]any {
 	gw := at.gw()
 	// a local proxy's prefix the entries go through stays (HermesThrough)
 	pre := hermesPrefix(at, path)
-	anth, split := hermesSplit(path)
 	chat := hermesProviderAt(gw)
-	mode, _ := hermesModeIn(path, magpieID)
+	mode, mine := hermesModeIn(path, magpieID)
 	chat.APIMode, chat.BaseURL = mode, pre+hermesBase(gw, mode)
-	if split {
-		chat.Models = slices.DeleteFunc(chat.Models, func(id string) bool { return slices.Contains(anth, id) })
+	var anth []any
+	for _, m := range sharedModels("hermes") {
+		if !mine && hermesOnMessages(m) {
+			anth = append(anth, hermesModelRow(m))
+		} else {
+			chat.Models = append(chat.Models, hermesModelRow(m))
+		}
 	}
 	out := [][2]any{{magpieID, hermesKept(at, path, magpieID, chat)}}
-	if !split {
+	if len(anth) == 0 {
 		return append(out, [2]any{hermesAnthropicID, nil})
 	}
 	mode, _ = hermesModeIn(path, hermesAnthropicID)
